@@ -1,4 +1,6 @@
 import os
+import secrets
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -6,9 +8,10 @@ from mcp.server.fastmcp import FastMCP
 
 from .models import TransferPayload
 from .rotowire_scraper import RotoWireLineupScraper
-from .state import store
+from .state import CONFIRMATION_TTL_SECONDS, store
 
 # Define the server
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import (
     AccessToken,
     ProviderTokenVerifier,
@@ -19,10 +22,10 @@ from pydantic import AnyHttpUrl
 from .oauth import FPLOAuthProvider
 
 
-PUBLIC_BASE_URL = os.environ.get(
-    "PUBLIC_BASE_URL",
-    "https://fpl-mcp-server-kaol.onrender.com",
-).rstrip("/")
+PUBLIC_BASE_URL = (
+    os.environ.get("PUBLIC_BASE_URL")
+    or "https://fpl-mcp-server-kaol.onrender.com"
+).strip().rstrip("/")
 
 PATH_SECRET = os.environ.get("MCP_PATH_SECRET", "").strip().strip("/")
 
@@ -122,11 +125,20 @@ async def _ensure_fixtures(client) -> str | None:
         return f"Error: Failed to load FPL fixtures data: {exc}"
 
 
+def _get_active_session_id() -> str | None:
+    """Resolve active session ID from OAuth access token subject or local state."""
+    access_token = get_access_token()
+    if access_token and access_token.subject:
+        return access_token.subject
+    return _active_session_id
+
+
 def _get_client():
     """Internal helper to get the active client"""
-    if not _active_session_id:
+    session_id = _get_active_session_id()
+    if not session_id:
         return None
-    return store.get_client(_active_session_id)
+    return store.get_client(session_id)
 
 
 @mcp.tool()
@@ -628,13 +640,81 @@ async def _build_picks_payload(
     return picks_out, chip_val, None
 
 
+_VALID_CHIPS = {"3xc", "bboost", "freehit", "wildcard"}
+
+
+def _create_confirmation(
+    action: str,
+    entry_id: int,
+    payload: dict,
+    *,
+    session_id: str | None = None,
+) -> str:
+    """Create and persist a short-lived (5-minute TTL) write confirmation ID."""
+    confirmation_id = secrets.token_urlsafe(16)
+    record = {
+        "action": action,
+        "entry_id": int(entry_id),
+        "session_id": session_id,
+        "payload": payload,
+        "created_at": time.time(),
+    }
+    store.confirmation_store.set(
+        confirmation_id,
+        record,
+        ttl_seconds=CONFIRMATION_TTL_SECONDS,
+    )
+    return confirmation_id
+
+
+def _consume_confirmation(
+    confirmation_id: str,
+    action: str,
+    entry_id: int,
+    payload: dict,
+    *,
+    session_id: str | None = None,
+) -> str | None:
+    """Validate and atomically consume a confirmation ID. Returns error string or None."""
+    record = store.confirmation_store.get(confirmation_id)
+    if not record:
+        return (
+            f"Error: Invalid or expired confirmation_id. Call {action} without "
+            f"confirmation_id first to preview and obtain a fresh confirmation_id "
+            f"(valid for {CONFIRMATION_TTL_SECONDS // 60} minutes)."
+        )
+    if record.get("action") != action:
+        return (
+            f"Error: confirmation_id was issued for '{record.get('action')}', "
+            f"not '{action}'."
+        )
+    if record.get("entry_id") != int(entry_id):
+        return "Error: confirmation_id does not match the authenticated FPL entry."
+    if record.get("session_id") and session_id and record.get("session_id") != session_id:
+        return "Error: confirmation_id does not belong to the active session."
+    if record.get("payload") != payload:
+        return (
+            f"Error: confirmation_id does not match the requested {action} parameters. "
+            f"Call {action} without confirmation_id to preview the new parameters first."
+        )
+    consumed = store.confirmation_store.pop(confirmation_id)
+    if not consumed:
+        return "Error: confirmation_id has already been used or expired."
+    return None
+
+
 @mcp.tool()
-async def make_transfers(player_names_out: list[str], player_names_in: list[str]) -> str:
+async def make_transfers(
+    player_names_out: list[str],
+    player_names_in: list[str],
+    confirmation_id: str | None = None,
+) -> str:
     """
-    Execute transfers using player names. IRREVERSIBLE once confirmed with FPL.
-    Provide equal-length lists of players to transfer out and in.
+    Preview or execute transfers using player names. IRREVERSIBLE once executed with FPL.
+    Two-step server-side confirmation is enforced:
+    1. Call with confirmation_id omitted/None to run a dry-run preview and receive a short-lived confirmation_id (5-minute TTL).
+    2. After the user explicitly confirms, re-call with the exact same player lists and that confirmation_id to execute.
     Example: player_names_out=["Salah"], player_names_in=["Haaland"]
-    Only call when the user explicitly confirms the exact transfer list.
     """
     client = _get_client()
     if not client:
@@ -734,6 +814,41 @@ async def make_transfers(player_names_out: list[str], player_names_in: list[str]
                 f"Error: Not enough budget. Bank £{bank/10:.1f}m, "
                 f"net cost £{-budget_delta/10:.1f}m after these transfers."
             )
+
+        canonical_payload = {
+            "transfers": [
+                {"element_out": int(o), "element_in": int(i)}
+                for o, i in zip(ids_out, ids_in)
+            ]
+        }
+        session_id = _get_active_session_id()
+
+        if not confirmation_id or not confirmation_id.strip():
+            cid = _create_confirmation(
+                "make_transfers",
+                int(entry_id),
+                canonical_payload,
+                session_id=session_id,
+            )
+            return (
+                "Dry-run transfer preview (NOT executed yet):\n"
+                + "\n".join(f"* {ln}" for ln in lines)
+                + f"\nBank before: £{bank/10:.1f}m | Bank after (est.): £{(bank + budget_delta)/10:.1f}m"
+                + f"\nconfirmation_id: {cid}"
+                + f"\nExpires in {CONFIRMATION_TTL_SECONDS // 60} minutes. "
+                + "Ask the user to explicitly confirm, then re-call make_transfers with the exact same "
+                + f'players and confirmation_id="{cid}".'
+            )
+
+        confirm_err = _consume_confirmation(
+            confirmation_id.strip(),
+            "make_transfers",
+            int(entry_id),
+            canonical_payload,
+            session_id=session_id,
+        )
+        if confirm_err:
+            return confirm_err
 
         gw = await client.get_current_gameweek()
         payload = {
@@ -856,11 +971,16 @@ async def set_captain(captain_name: str, vice_captain_name: str) -> str:
 
 
 @mcp.tool()
-async def activate_chip(chip_name: str) -> str:
+async def activate_chip(
+    chip_name: str,
+    confirmation_id: str | None = None,
+) -> str:
     """
-    Activate an FPL chip for the current gameweek: wildcard, freehit, bboost (bench boost), or 3xc (triple captain).
+    Preview or activate an FPL chip for the current gameweek: wildcard, freehit, bboost (bench boost), or 3xc (triple captain).
     Pass chip_name as one of: wildcard, freehit, bboost, 3xc (aliases like 'triple captain', 'bb' also accepted).
-    IRREVERSIBLE for the gameweek once the deadline passes. Only call when the user explicitly confirms.
+    IRREVERSIBLE for the gameweek once the deadline passes. Two-step server-side confirmation is enforced:
+    1. Call with confirmation_id omitted/None to preview and receive a short-lived confirmation_id (5-minute TTL).
+    2. After the user explicitly confirms, re-call with chip_name and that exact confirmation_id to activate.
     """
     client = _get_client()
     if not client:
@@ -877,8 +997,41 @@ async def activate_chip(chip_name: str) -> str:
         )
         if err:
             return f"Error: {err}"
-        if not chip:
-            return "Error: Could not interpret chip name."
+        if not chip or chip not in _VALID_CHIPS:
+            return (
+                f"Error: Could not interpret chip name '{chip_name}'. "
+                "Valid chips: wildcard, freehit, bboost, 3xc."
+            )
+
+        canonical_payload = {"chip": chip}
+        session_id = _get_active_session_id()
+
+        if not confirmation_id or not confirmation_id.strip():
+            cid = _create_confirmation(
+                "activate_chip",
+                int(entry_id),
+                canonical_payload,
+                session_id=session_id,
+            )
+            return (
+                "Dry-run chip activation preview (NOT executed yet):\n"
+                f"Chip to activate: {chip}\n"
+                f"confirmation_id: {cid}\n"
+                f"Expires in {CONFIRMATION_TTL_SECONDS // 60} minutes. "
+                "Ask the user to explicitly confirm, then re-call activate_chip with "
+                f'chip_name="{chip}" and confirmation_id="{cid}".'
+            )
+
+        confirm_err = _consume_confirmation(
+            confirmation_id.strip(),
+            "activate_chip",
+            int(entry_id),
+            canonical_payload,
+            session_id=session_id,
+        )
+        if confirm_err:
+            return confirm_err
+
         await client.save_my_team(entry_id, picks, chip=chip)
         return f"Chip activated: {chip}. Verify in the FPL app."
     except Exception as e:

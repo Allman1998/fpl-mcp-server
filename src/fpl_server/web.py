@@ -135,6 +135,8 @@ async def submit_login(request_id: str, email: str = Form(...), password: str = 
             session_id = str(uuid.uuid4())
             client = FPLClient(store=store)
             client.set_api_token(token)
+            if getattr(auth, "cookies", None):
+                client.set_cookies(auth.cookies)
 
             # Entry ID will be fetched automatically from /me endpoint in set_login_success
             await store.set_login_success(request_id, session_id, client)

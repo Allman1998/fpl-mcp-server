@@ -14,7 +14,8 @@ RUN python -m pip install --no-cache-dir \
     "playwright>=1.40.0" \
     "pydantic>=2.0.0" \
     "python-multipart>=0.0.9" \
-    "beautifulsoup4>=4.12.0"
+    "beautifulsoup4>=4.12.0" \
+    "upstash-redis>=1.10.0"
 
 RUN python -m pip install --no-cache-dir --no-deps .
 

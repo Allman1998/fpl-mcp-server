@@ -5,10 +5,12 @@ import uuid
 import uvicorn
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
+from starlette.routing import Mount, Route, request_response
 
 from mcp.server.auth import routes as mcp_auth_routes
+from mcp.server.auth.handlers.register import RegistrationHandler
 from mcp.server.auth.provider import ProviderTokenVerifier
 from mcp.server.auth.settings import ClientRegistrationOptions
 
@@ -35,10 +37,10 @@ if not PATH_SECRET:
     raise RuntimeError("MCP_PATH_SECRET must be set")
 
 
-PUBLIC_BASE_URL = os.environ.get(
-    "PUBLIC_BASE_URL",
-    "https://fpl-mcp-server-kaol.onrender.com",
-).rstrip("/")
+PUBLIC_BASE_URL = (
+    os.environ.get("PUBLIC_BASE_URL")
+    or "https://fpl-mcp-server-kaol.onrender.com"
+).strip().rstrip("/")
 
 
 MCP_PUBLIC_PATH = f"/mcp/{PATH_SECRET}"
@@ -47,6 +49,11 @@ MCP_PUBLIC_URL = (
     f"{PUBLIC_BASE_URL}{MCP_PUBLIC_PATH}"
 )
 
+ROOT_RESOURCE_METADATA_URL = (
+    f"{PUBLIC_BASE_URL}/.well-known/oauth-protected-resource"
+)
+
+ROOT_OAUTH_ISSUER = PUBLIC_BASE_URL
 OAUTH_ISSUER = MCP_PUBLIC_URL
 
 
@@ -59,15 +66,14 @@ mcp._token_verifier = ProviderTokenVerifier(
     oauth_provider
 )
 
+CLIENT_REGISTRATION_OPTIONS = ClientRegistrationOptions(
+    enabled=True,
+    valid_scopes=["read"],
+    default_scopes=["read"],
+)
 
 if mcp.settings.auth is not None:
-    mcp.settings.auth.client_registration_options = (
-        ClientRegistrationOptions(
-            enabled=True,
-            valid_scopes=["read"],
-            default_scopes=["read"],
-        )
-    )
+    mcp.settings.auth.client_registration_options = CLIENT_REGISTRATION_OPTIONS
 
 
 # ============================================================
@@ -79,65 +85,61 @@ if mcp.settings.auth is not None:
 # Claude is a public OAuth client, so advertise "none".
 # ============================================================
 
-_original_build_metadata = (
-    mcp_auth_routes.build_metadata
-)
+if not getattr(mcp_auth_routes.build_metadata, "_fpl_public_client_patched", False):
+    _original_build_metadata = mcp_auth_routes.build_metadata
 
-
-def _build_metadata_with_public_client(
-    *args,
-    **kwargs,
-):
-    metadata = _original_build_metadata(
+    def _build_metadata_with_public_client(
         *args,
         **kwargs,
-    )
+    ):
+        metadata = _original_build_metadata(
+            *args,
+            **kwargs,
+        )
 
-    existing_methods = (
-        metadata.token_endpoint_auth_methods_supported
-        or []
-    )
+        existing_methods = (
+            metadata.token_endpoint_auth_methods_supported
+            or []
+        )
 
-    if "none" not in existing_methods:
-        metadata.token_endpoint_auth_methods_supported = [
-            "none",
-            *existing_methods,
-        ]
+        if "none" not in existing_methods:
+            metadata.token_endpoint_auth_methods_supported = [
+                "none",
+                *existing_methods,
+            ]
 
-    return metadata
+        return metadata
 
-
-mcp_auth_routes.build_metadata = (
-    _build_metadata_with_public_client
-)
+    _build_metadata_with_public_client._fpl_public_client_patched = True
+    mcp_auth_routes.build_metadata = _build_metadata_with_public_client
 
 
 # ============================================================
 # OAUTH LOGIN REDIRECT
 # ============================================================
 
-_original_authorize = oauth_provider.authorize
+if not getattr(oauth_provider.authorize, "_fpl_oauth_login_patched", False):
+    _original_authorize = oauth_provider.authorize
 
-
-async def _oauth_authorize(
-    client,
-    params,
-):
-    login_url = await _original_authorize(
+    async def _oauth_authorize(
         client,
         params,
-    )
+    ):
+        login_url = await _original_authorize(
+            client,
+            params,
+        )
 
-    login_url = login_url.replace(
-        f"{PUBLIC_BASE_URL}/login/",
-        f"{PUBLIC_BASE_URL}/oauth/login/",
-        1,
-    )
+        login_url = login_url.replace(
+            f"{PUBLIC_BASE_URL}/login/",
+            f"{PUBLIC_BASE_URL}/oauth/login/",
+            1,
+        )
 
-    return login_url
+        return login_url
 
-
-oauth_provider.authorize = _oauth_authorize
+    _oauth_authorize._fpl_oauth_login_patched = True
+    oauth_provider.authorize = _oauth_authorize
 
 
 # ============================================================
@@ -193,39 +195,58 @@ def protected_resource_metadata():
     return {
         "resource": MCP_PUBLIC_URL,
         "authorization_servers": [
-            OAUTH_ISSUER
+            ROOT_OAUTH_ISSUER,
         ],
         "scopes_supported": [
-            "read"
+            "read",
         ],
         "bearer_methods_supported": [
-            "header"
+            "header",
         ],
     }
 
+
+def _build_oauth_authorization_server_metadata(
+    issuer: str,
+    registration_endpoint: str,
+) -> dict:
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": f"{MCP_PUBLIC_URL}/authorize",
+        "token_endpoint": f"{MCP_PUBLIC_URL}/token",
+        "registration_endpoint": registration_endpoint,
+        "scopes_supported": ["read"],
+        "response_types_supported": ["code"],
+        "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
+        ],
+        "token_endpoint_auth_methods_supported": [
+            "none",
+            "client_secret_post",
+            "client_secret_basic",
+        ],
+        "code_challenge_methods_supported": ["S256"],
+    }
+
+
+async def oauth_authorization_server_metadata_root(_request):
+    """RFC 8414 root authorization-server metadata at /.well-known/oauth-authorization-server."""
+    return JSONResponse(
+        _build_oauth_authorization_server_metadata(
+            issuer=ROOT_OAUTH_ISSUER,
+            registration_endpoint=f"{PUBLIC_BASE_URL}/register",
+        )
+    )
 
 
 async def oauth_authorization_server_metadata(_request):
     """RFC 8414 authorization-server metadata (path-insertion URL)."""
     return JSONResponse(
-        {
-            "issuer": OAUTH_ISSUER,
-            "authorization_endpoint": f"{OAUTH_ISSUER}/authorize",
-            "token_endpoint": f"{OAUTH_ISSUER}/token",
-            "registration_endpoint": f"{OAUTH_ISSUER}/register",
-            "scopes_supported": ["read"],
-            "response_types_supported": ["code"],
-            "grant_types_supported": [
-                "authorization_code",
-                "refresh_token",
-            ],
-            "token_endpoint_auth_methods_supported": [
-                "none",
-                "client_secret_post",
-                "client_secret_basic",
-            ],
-            "code_challenge_methods_supported": ["S256"],
-        }
+        _build_oauth_authorization_server_metadata(
+            issuer=OAUTH_ISSUER,
+            registration_endpoint=f"{PUBLIC_BASE_URL}/register",
+        )
     )
 
 
@@ -367,7 +388,7 @@ async def oauth_login_page(
         "request_id"
     ]
 
-    pending = oauth_provider.pending.get(
+    pending = oauth_provider.get_pending(
         request_id
     )
 
@@ -390,7 +411,7 @@ async def oauth_login_page(
 async def oauth_login_status(request):
     """Poll FPL login progress for the OAuth flow."""
     request_id = request.path_params["request_id"]
-    pending = oauth_provider.pending.get(request_id)
+    pending = oauth_provider.get_pending(request_id)
     if not pending:
         # may have completed and been popped
         return HTMLResponse(
@@ -398,7 +419,7 @@ async def oauth_login_status(request):
             "<p>Please reconnect the FPL Manager connector.</p>",
             status_code=400,
         )
-    status = getattr(pending, "login_status", None) or "pending"
+    status = pending.login_status or "pending"
     if status == "pending":
         return HTMLResponse(
             """<!DOCTYPE html><html><head>
@@ -414,10 +435,10 @@ main{padding:36px;border-radius:24px;background:#f9f9f5;box-shadow:0 25px 70px r
 </main></body></html>"""
         )
     if status == "failed":
-        msg = getattr(pending, "login_error", None) or "FPL authentication failed."
+        msg = pending.login_error or "FPL authentication failed."
         return login_error(msg)
     if status == "success":
-        session_id = getattr(pending, "login_session_id", None)
+        session_id = pending.login_session_id
         if not session_id:
             return login_error(
                 "OAuth request expired before authentication completed."
@@ -436,7 +457,7 @@ main{padding:36px;border-radius:24px;background:#f9f9f5;box-shadow:0 25px 70px r
 async def oauth_login_submit(request):
     request_id = request.path_params["request_id"]
 
-    pending = oauth_provider.pending.get(request_id)
+    pending = oauth_provider.get_pending(request_id)
 
     if not pending:
         return HTMLResponse(
@@ -452,9 +473,10 @@ async def oauth_login_submit(request):
         token = (form.get("token") or "").strip()
 
         # Allow retry after a previous failure on the same request_id
-        if getattr(pending, "login_status", None) == "failed":
-            pending.login_status = None
-            pending.login_error = None
+        if pending.login_status == "failed":
+            oauth_provider.update_pending(
+                request_id, login_status=None, login_error=None
+            )
 
         import asyncio
 
@@ -471,9 +493,10 @@ async def oauth_login_submit(request):
                     client.set_api_token(tok)
                     me = await client.get_me()
                     if not me:
-                        pending.login_status = "failed"
-                        pending.login_error = (
-                            "Token was rejected by FPL (/api/me failed)."
+                        oauth_provider.update_pending(
+                            request_id,
+                            login_status="failed",
+                            login_error="Token was rejected by FPL (/api/me failed).",
                         )
                         return
                     client.user_info = me
@@ -481,16 +504,21 @@ async def oauth_login_submit(request):
                         request_id, session_id, client
                     )
                     mcp_tools._active_session_id = session_id
-                    pending.login_session_id = session_id
-                    pending.login_status = "success"
+                    oauth_provider.update_pending(
+                        request_id,
+                        login_session_id=session_id,
+                        login_status="success",
+                    )
                 except Exception as exc:
-                    pending.login_status = "failed"
-                    pending.login_error = (
-                        f"Token login failed: {exc}"
+                    oauth_provider.update_pending(
+                        request_id,
+                        login_status="failed",
+                        login_error=f"Token login failed: {exc}",
                     )
 
-            pending.login_status = "pending"
-            pending.login_error = None
+            oauth_provider.update_pending(
+                request_id, login_status="pending", login_error=None
+            )
             asyncio.create_task(_run_token_login())
             return RedirectResponse(
                 f"/oauth/login/{request_id}/status",
@@ -504,9 +532,9 @@ async def oauth_login_submit(request):
 
         # Mark pending login and run Playwright in the background so the
         # HTTP response is not killed by Render's request timeout.
-        pending.login_status = "pending"
-        pending.login_error = None
-        pending.login_redirect = None
+        oauth_provider.update_pending(
+            request_id, login_status="pending", login_error=None
+        )
 
         async def _run_login():
             try:
@@ -516,33 +544,42 @@ async def oauth_login_submit(request):
                     timeout=180.0,
                 )
                 if not token:
-                    pending.login_status = "failed"
-                    pending.login_error = (
-                        auth.failure_reason
-                        or "FPL authentication failed."
+                    oauth_provider.update_pending(
+                        request_id,
+                        login_status="failed",
+                        login_error=auth.failure_reason or "FPL authentication failed.",
                     )
                     return
 
                 session_id = str(uuid.uuid4())
                 client = FPLClient(store=store)
                 client.set_api_token(token)
+                if getattr(auth, "cookies", None):
+                    client.set_cookies(auth.cookies)
                 await store.set_login_success(
                     request_id, session_id, client
                 )
                 mcp_tools._active_session_id = session_id
                 # Defer complete_fpl_login until status page redirects,
                 # so pending remains available for polling.
-                pending.login_session_id = session_id
-                pending.login_status = "success"
+                oauth_provider.update_pending(
+                    request_id,
+                    login_session_id=session_id,
+                    login_status="success",
+                )
             except asyncio.TimeoutError:
-                pending.login_status = "failed"
-                pending.login_error = (
-                    "FPL login timed out after 3 minutes. The Premier League site may be blocking this server — please try again once, or retry later."
+                oauth_provider.update_pending(
+                    request_id,
+                    login_status="failed",
+                    login_error=(
+                        "FPL login timed out after 3 minutes. The Premier League site may be blocking this server — please try again once, or retry later."
+                    ),
                 )
             except Exception as exc:
-                pending.login_status = "failed"
-                pending.login_error = (
-                    f"FPL authentication failed: {exc}"
+                oauth_provider.update_pending(
+                    request_id,
+                    login_status="failed",
+                    login_error=f"FPL authentication failed: {exc}",
                 )
 
         asyncio.create_task(_run_login())
@@ -639,6 +676,57 @@ class NormalizeMcpPathMiddleware:
         await self.app(scope, receive, send)
 
 
+class WwwAuthenticateMiddleware:
+    """Ensure 401 responses from the MCP endpoint advertise root protected resource metadata."""
+
+    def __init__(self, app, resource_metadata_url: str):
+        self.app = app
+        self.header_value = (
+            f'Bearer resource_metadata="{resource_metadata_url}"'
+        ).encode("ascii")
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if (
+                message.get("type") == "http.response.start"
+                and message.get("status") == 401
+            ):
+                headers = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower() != b"www-authenticate"
+                ]
+                headers.append((b"www-authenticate", self.header_value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+def _oauth_cors(handler, allow_methods: list[str]):
+    return CORSMiddleware(
+        app=request_response(handler),
+        allow_origins=["*"],
+        allow_methods=allow_methods,
+        allow_headers=["*"],
+    )
+
+
+_root_registration_handler = RegistrationHandler(
+    oauth_provider,
+    options=CLIENT_REGISTRATION_OPTIONS,
+)
+
+mcp_protected_http_app = WwwAuthenticateMiddleware(
+    mcp_http_app,
+    ROOT_RESOURCE_METADATA_URL,
+)
+
+
 # ============================================================
 # ROUTES
 # ============================================================
@@ -652,28 +740,55 @@ routes = [
         methods=["GET"],
     ),
 
-    # Protected Resource Metadata - root fallback
+    # Protected Resource Metadata - root (RFC 9728)
     Route(
         "/.well-known/oauth-protected-resource",
-        protected_resource_metadata_root,
-        methods=["GET"],
+        endpoint=_oauth_cors(
+            protected_resource_metadata_root,
+            ["GET", "OPTIONS"],
+        ),
+        methods=["GET", "OPTIONS"],
     ),
 
     # Protected Resource Metadata - MCP path
     Route(
         f"/.well-known/oauth-protected-resource{MCP_PUBLIC_PATH}",
-        protected_resource_metadata_mcp,
-        methods=["GET"],
+        endpoint=_oauth_cors(
+            protected_resource_metadata_mcp,
+            ["GET", "OPTIONS"],
+        ),
+        methods=["GET", "OPTIONS"],
+    ),
+
+    # Authorization Server Metadata - root (RFC 8414)
+    Route(
+        "/.well-known/oauth-authorization-server",
+        endpoint=_oauth_cors(
+            oauth_authorization_server_metadata_root,
+            ["GET", "OPTIONS"],
+        ),
+        methods=["GET", "OPTIONS"],
     ),
 
     # RFC 8414 path-insertion form (issuer has a path component):
     #   /.well-known/oauth-authorization-server/mcp/<secret>
-    # Claude and other clients use this; the SDK only serves the
-    # path-appended form under the mount.
     Route(
         f"/.well-known/oauth-authorization-server{MCP_PUBLIC_PATH}",
-        oauth_authorization_server_metadata,
-        methods=["GET"],
+        endpoint=_oauth_cors(
+            oauth_authorization_server_metadata,
+            ["GET", "OPTIONS"],
+        ),
+        methods=["GET", "OPTIONS"],
+    ),
+
+    # Dynamic Client Registration - root (RFC 7591)
+    Route(
+        "/register",
+        endpoint=_oauth_cors(
+            _root_registration_handler.handle,
+            ["POST", "OPTIONS"],
+        ),
+        methods=["POST", "OPTIONS"],
     ),
 
     # OAuth login UI
@@ -697,7 +812,7 @@ routes = [
     # MCP application (path normalized by NormalizeMcpPathMiddleware)
     Mount(
         MCP_PUBLIC_PATH + "/",
-        app=mcp_http_app,
+        app=mcp_protected_http_app,
     ),
 
     # Existing web application
