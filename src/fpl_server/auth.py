@@ -155,6 +155,7 @@ class FPLAutomation:
         self.email = email
         self.password = password
         self.api_token: Optional[str] = None
+        self.cookies: dict[str, str] = {}
         self.failure_reason: str | None = None
         self.base_url = "https://fantasy.premierleague.com"
 
@@ -376,6 +377,15 @@ class FPLAutomation:
                 # Observe an explicit, sanitised rejection rather than masking it as a token timeout.
                 for _ in range(30):
                     if self.api_token:
+                        try:
+                            raw_cookies = await context.cookies()
+                            self.cookies = {
+                                c["name"]: c["value"]
+                                for c in raw_cookies
+                                if c.get("name") and c.get("value") is not None
+                            }
+                        except Exception:
+                            pass
                         return self.api_token
                     failure = await _visible_login_failure(page)
                     if failure:

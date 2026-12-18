@@ -18,6 +18,7 @@ class FPLClient:
         self.session: httpx.AsyncClient | None = None
         self._session_loop: asyncio.AbstractEventLoop | None = None
         self.api_token = None
+        self.cookies: Dict[str, str] = {}
         self.team_id: Optional[int] = None
         self.user_info: Optional[Dict[str, Any]] = None  # Store user info from /me
         self._store = store
@@ -26,6 +27,36 @@ class FPLClient:
         if not token.startswith("Bearer "):
             token = f"Bearer {token}"
         self.api_token = token
+
+    def set_cookies(self, cookies: Dict[str, str]):
+        self.cookies = dict(cookies)
+
+    def to_session_dict(self) -> Dict[str, Any]:
+        """Serialize authentication state (token, cookies, user info) for persistent storage."""
+        return {
+            "api_token": self.api_token,
+            "cookies": dict(self.cookies),
+            "team_id": self.team_id,
+            "user_info": self.user_info,
+        }
+
+    @classmethod
+    def from_session_dict(
+        cls,
+        data: Dict[str, Any],
+        store: Optional['SessionStore'] = None,
+    ) -> 'FPLClient':
+        """Rehydrate an FPLClient from persisted session state."""
+        client = cls(store=store)
+        api_token = data.get("api_token")
+        if api_token:
+            client.set_api_token(api_token)
+        cookies = data.get("cookies")
+        if isinstance(cookies, dict):
+            client.set_cookies(cookies)
+        client.team_id = data.get("team_id")
+        client.user_info = data.get("user_info")
+        return client
 
     def _get_session(self) -> httpx.AsyncClient:
         current_loop = asyncio.get_running_loop()
@@ -36,6 +67,7 @@ class FPLClient:
         if self.session is None:
             self.session = httpx.AsyncClient(
                 headers={"User-Agent": "Mozilla/5.0"},
+                cookies=self.cookies or None,
                 timeout=30.0,
             )
             self._session_loop = current_loop

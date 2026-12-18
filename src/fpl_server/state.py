@@ -6,8 +6,14 @@ import asyncio
 from difflib import SequenceMatcher
 from .client import FPLClient
 from .models import BootstrapData, ElementData, EventData, FixtureData
+from .persistent_store import PersistentStore
 
 logger = logging.getLogger("fpl_state")
+
+FPL_SESSION_TTL_SECONDS = 30 * 24 * 3600
+PENDING_LOGIN_TTL_SECONDS = 600
+CONFIRMATION_TTL_SECONDS = 300
+
 
 @dataclass
 class PendingLogin:
@@ -16,20 +22,79 @@ class PendingLogin:
     session_id: Optional[str] = None
     error: Optional[str] = None
 
+    def to_dict(self) -> dict:
+        return {
+            "created_at": self.created_at,
+            "status": self.status,
+            "session_id": self.session_id,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PendingLogin":
+        return cls(
+            created_at=float(data["created_at"]),
+            status=str(data.get("status", "pending")),
+            session_id=data.get("session_id"),
+            error=data.get("error"),
+        )
+
+
+class _PendingLoginMap:
+    """Dict-like view over PersistentStore for PendingLogin records."""
+
+    def __init__(self, store: PersistentStore):
+        self._store = store
+
+    def get(self, request_id: str, default=None) -> Optional[PendingLogin]:
+        raw = self._store.get(request_id)
+        if not raw:
+            return default
+        return PendingLogin.from_dict(raw)
+
+    def __setitem__(self, request_id: str, value: PendingLogin) -> None:
+        self._store.set(request_id, value.to_dict(), ttl_seconds=PENDING_LOGIN_TTL_SECONDS)
+
+    def __contains__(self, request_id: str) -> bool:
+        return self._store.exists(request_id)
+
+    def pop(self, request_id: str, default=None) -> Optional[PendingLogin]:
+        raw = self._store.pop(request_id)
+        if not raw:
+            return default
+        return PendingLogin.from_dict(raw)
+
+
 class SessionStore:
-    def __init__(self):
-        # Maps request_id (from URL) -> Login Status
-        self.pending_logins: Dict[str, PendingLogin] = {}
-        
-        # Maps session_id (given to LLM) -> Authenticated FPLClient
+    def __init__(self, persistent_store: Optional[PersistentStore] = None):
+        base_store = (
+            persistent_store
+            if persistent_store is not None
+            else PersistentStore(namespace="fpl")
+        )
+        # Persistent stores (Upstash Redis when configured, in-memory dict fallback otherwise)
+        self.pending_login_store = base_store.scoped(
+            "pending_logins", default_ttl=PENDING_LOGIN_TTL_SECONDS
+        )
+        self.session_store = base_store.scoped(
+            "sessions", default_ttl=FPL_SESSION_TTL_SECONDS
+        )
+        self.confirmation_store = base_store.scoped(
+            "confirmations", default_ttl=CONFIRMATION_TTL_SECONDS
+        )
+
+        # Maps request_id (from URL) -> Login Status (backed by PersistentStore)
+        self.pending_logins = _PendingLoginMap(self.pending_login_store)
+
+        # In-process cache of active FPLClient instances (persisted in session_store)
         self.active_sessions: Dict[str, FPLClient] = {}
-        
+
         # Bootstrap data loaded on-demand from API
         self.bootstrap_data: Optional[BootstrapData] = None
-        
+
         # Fixtures data loaded on-demand from API
         self.fixtures_data: Optional[List[FixtureData]] = None
-        
+
         # Player name lookup maps for intelligent searching
         # Maps normalized name -> list of player IDs (handles duplicates)
         self.player_name_map: Dict[str, List[int]] = {}
@@ -125,10 +190,25 @@ class SessionStore:
     def create_login_request(self, request_id: str):
         self.pending_logins[request_id] = PendingLogin(created_at=time.time())
 
+    def save_session(self, session_id: str, client: FPLClient) -> None:
+        """Cache and persist an authenticated FPLClient session."""
+        self.active_sessions[session_id] = client
+        if hasattr(client, "to_session_dict"):
+            self.session_store.set(
+                session_id,
+                client.to_session_dict(),
+                ttl_seconds=FPL_SESSION_TTL_SECONDS,
+            )
+
+    def delete_session(self, session_id: str) -> None:
+        """Remove a session from both in-memory cache and PersistentStore."""
+        self.active_sessions.pop(session_id, None)
+        self.session_store.delete(session_id)
+
     async def set_login_success(self, request_id: str, session_id: str, client: FPLClient):
         """Set login success, retaining only loop-safe client state for MCP use."""
         self.active_sessions[session_id] = client
-        
+
         # Fetch user info after successful login and store it in the client
         try:
             user_data = await client.get_me()
@@ -141,18 +221,33 @@ class SessionStore:
             # Web authentication and MCP tools run on different event loops. Dispose
             # the web loop's connection pool; the client lazily creates a new one in MCP.
             await client.close()
-        
-        if request_id in self.pending_logins:
-            self.pending_logins[request_id].status = "success"
-            self.pending_logins[request_id].session_id = session_id
+
+        # Persist complete session (API token, cookies, user_info) to PersistentStore
+        self.save_session(session_id, client)
+
+        pending = self.pending_logins.get(request_id)
+        if pending is not None:
+            pending.status = "success"
+            pending.session_id = session_id
+            self.pending_logins[request_id] = pending
 
     def set_login_failure(self, request_id: str, error: str):
-        if request_id in self.pending_logins:
-            self.pending_logins[request_id].status = "failed"
-            self.pending_logins[request_id].error = error
+        pending = self.pending_logins.get(request_id)
+        if pending is not None:
+            pending.status = "failed"
+            pending.error = error
+            self.pending_logins[request_id] = pending
 
     def get_client(self, session_id: str) -> Optional[FPLClient]:
-        return self.active_sessions.get(session_id)
+        client = self.active_sessions.get(session_id)
+        if client is not None:
+            return client
+        raw = self.session_store.get(session_id)
+        if not raw:
+            return None
+        client = FPLClient.from_session_dict(raw, store=self)
+        self.active_sessions[session_id] = client
+        return client
     
     def get_team_by_id(self, team_id: int) -> Optional[dict]:
         """Get team information by ID"""
