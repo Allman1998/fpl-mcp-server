@@ -209,12 +209,26 @@ class SessionStore:
         """Set login success, retaining only loop-safe client state for MCP use."""
         self.active_sessions[session_id] = client
 
-        # Fetch user info after successful login and store it in the client
+        # Fetch user info after successful login if not already validated
         try:
-            user_data = await client.get_me()
-            client.user_info = user_data  # Store the user info in the client
-            entry_id = user_data.get('player', {}).get('entry')
-            logger.info(f"Fetched and stored user info for session {session_id}: entry_id={entry_id}")
+            existing_entry = (
+                client.user_info.get("player", {}).get("entry")
+                if isinstance(client.user_info, dict)
+                and isinstance(client.user_info.get("player"), dict)
+                else None
+            )
+            if existing_entry is None:
+                user_data = await client.get_me()
+                client.user_info = user_data  # Store the user info in the client
+                entry_id = (
+                    user_data.get("player", {}).get("entry")
+                    if isinstance(user_data, dict)
+                    and isinstance(user_data.get("player"), dict)
+                    else None
+                )
+                logger.info(f"Fetched and stored user info for session {session_id}: entry_id={entry_id}")
+            else:
+                logger.info(f"Using validated user info for session {session_id}: entry_id={existing_entry}")
         except Exception as e:
             logger.error(f"Failed to fetch user info after login: {e}")
         finally:

@@ -1,4 +1,6 @@
 import contextlib
+import html
+import json
 import os
 import uuid
 
@@ -283,12 +285,14 @@ body {
     min-height: 100vh;
     display: grid;
     place-items: center;
+    padding: 20px;
+    box-sizing: border-box;
     background: #e9ebe5;
     font-family: system-ui, sans-serif;
     color: #17211b;
 }
 main {
-    width: min(92%, 420px);
+    width: min(92%, 440px);
     padding: 32px;
     border-radius: 24px;
     background: #f9f9f5;
@@ -302,14 +306,23 @@ label {
     color: #68726c;
     font-size: 13px;
 }
-input {
+input, textarea {
     width: 100%;
     box-sizing: border-box;
     margin-top: 7px;
     padding: 13px;
     border: 1px solid #ccd1ca;
     border-radius: 10px;
-    font-size: 16px;
+    font-size: 15px;
+    font-family: inherit;
+    background: #fff;
+    color: #17211b;
+}
+textarea {
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.4;
 }
 button {
     width: 100%;
@@ -323,6 +336,10 @@ button {
     font-weight: 700;
     cursor: pointer;
 }
+button.secondary {
+    margin-top: 14px;
+    background: #2f5a3e;
+}
 .note {
     margin-top: 16px;
     font-size: 12px;
@@ -335,6 +352,40 @@ button {
     background: #f6dfdc;
     color: #8b332c;
     margin-bottom: 8px;
+    font-size: 13px;
+    line-height: 1.45;
+}
+details.token-panel {
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px solid #d9ddd6;
+}
+details.token-panel summary {
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 650;
+    color: #2f5a3e;
+    list-style: none;
+}
+details.token-panel summary::-webkit-details-marker { display: none; }
+details.token-panel summary::before {
+    content: "▸ ";
+    display: inline-block;
+}
+details.token-panel[open] summary::before {
+    content: "▾ ";
+}
+.hint {
+    margin-top: 10px;
+    font-size: 12px;
+    color: #55605a;
+    line-height: 1.5;
+}
+.hint code {
+    background: #eaeee8;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11px;
 }
 </style>
 </head>
@@ -357,9 +408,22 @@ FPL password
 </label>
 <button type="submit">Connect FPL account</button>
 </form>
+<details class="token-panel"{token_panel_open}>
+<summary>Paste FPL Session / Token (bypass browser login)</summary>
+<div class="hint">
+1. Sign in at <strong>fantasy.premierleague.com</strong>, open DevTools (F12 → Network), refresh, and click any <code>me/</code> or <code>my-team/</code> request.<br>
+2. Copy the <code>x-api-authorization</code> header value (<code>Bearer eyJ...</code>) — or your <code>Cookie</code> header — and paste it below.
+</div>
+<form method="post">
+<label>
+FPL access token or session cookie
+<textarea name="token" rows="3" placeholder="Bearer eyJhbGciOi... (or pl_profile=...; sessionid=...)" required></textarea>
+</label>
+<button type="submit" class="secondary">Connect with pasted token</button>
+</form>
+</details>
 <div class="note">
-After you submit, wait on the next screen — login can take up to a couple of minutes on this host.
-This login is requested by your FPL Manager MCP connection.
+Browser login can take up to 3 minutes on this host. If Premier League bot protection blocks it, use <strong>Paste FPL Session / Token</strong> above for instant sign-in.
 </div>
 </main>
 </body>
@@ -367,16 +431,93 @@ This login is requested by your FPL Manager MCP connection.
 """
 
 
+def _parse_cookie_string(raw: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            cookies[name] = value
+    return cookies
+
+
+def parse_fpl_credential(raw: str) -> tuple[str | None, dict[str, str]]:
+    """Parse a pasted FPL OIDC Bearer token or Cookie header string.
+
+    Accepts:
+    - Raw JWT access token (`eyJ...`) or `Bearer eyJ...`
+    - Copied header line (`x-api-authorization: Bearer ...` or `authorization: Bearer ...`)
+    - JSON payload containing `access_token` (e.g. from `/as/token`)
+    - Session cookie string (`Cookie: pl_profile=...; sessionid=...` or `pl_profile=...`)
+
+    Returns `(api_token, cookies)`.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None, {}
+
+    # Unwrap accidental surrounding quotes
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+
+    # JSON response from /as/token or OIDC storage
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and parsed.get("access_token"):
+                tok = str(parsed["access_token"]).strip()
+                if tok:
+                    if not tok.lower().startswith("bearer "):
+                        tok = f"Bearer {tok}"
+                    else:
+                        tok = f"Bearer {tok[7:].strip()}"
+                    return tok, {}
+        except Exception:
+            pass
+
+    lower = text.lower()
+    if lower.startswith("cookie:"):
+        return None, _parse_cookie_string(text.split(":", 1)[1].strip())
+
+    for header_prefix in ("x-api-authorization:", "authorization:"):
+        if lower.startswith(header_prefix):
+            text = text.split(":", 1)[1].strip()
+            lower = text.lower()
+            break
+
+    if lower.startswith("bearer "):
+        tok_body = text[7:].strip()
+        if not tok_body:
+            return None, {}
+        return f"Bearer {tok_body}", {}
+
+    # Detect Cookie header value (semicolon-separated pairs or known FPL cookie names)
+    known_cookie_prefixes = ("pl_profile=", "sessionid=", "csrftoken=", "datadome=")
+    if (";" in text and "=" in text) or lower.startswith(known_cookie_prefixes):
+        cookies = _parse_cookie_string(text)
+        if cookies:
+            return None, cookies
+
+    return f"Bearer {text}", {}
+
+
+def _render_login_page(error_message: str = "", *, open_token_panel: bool = False) -> str:
+    error_html = f'<div class="error">{html.escape(error_message)}</div>' if error_message else ""
+    panel_attr = " open" if open_token_panel else ""
+    return LOGIN_PAGE.replace("{error}", error_html).replace("{token_panel_open}", panel_attr)
 
 
 def login_error(
     message: str,
+    *,
+    open_token_panel: bool = False,
 ):
     return HTMLResponse(
-        LOGIN_PAGE.replace(
-            "{error}",
-            f'<div class="error">{message}</div>',
-        ),
+        _render_login_page(message, open_token_panel=open_token_panel),
         status_code=400,
     )
 
@@ -399,12 +540,7 @@ async def oauth_login_page(
             status_code=400,
         )
 
-    return HTMLResponse(
-        LOGIN_PAGE.replace(
-            "{error}",
-            "",
-        )
-    )
+    return HTMLResponse(_render_login_page())
 
 
 
@@ -436,7 +572,7 @@ main{padding:36px;border-radius:24px;background:#f9f9f5;box-shadow:0 25px 70px r
         )
     if status == "failed":
         msg = pending.login_error or "FPL authentication failed."
-        return login_error(msg)
+        return login_error(msg, open_token_panel=True)
     if status == "success":
         session_id = pending.login_session_id
         if not session_id:
@@ -480,54 +616,57 @@ async def oauth_login_submit(request):
 
         import asyncio
 
-        # Fast path: pasted FPL access token (reliable on Render)
+        # Direct bypass path: pasted FPL OIDC Bearer access token or session Cookie header
         if token:
-            async def _run_token_login():
-                try:
-                    if not token.lower().startswith("bearer "):
-                        tok = f"Bearer {token}"
-                    else:
-                        tok = token
-                    session_id = str(uuid.uuid4())
-                    client = FPLClient(store=store)
-                    client.set_api_token(tok)
-                    me = await client.get_me()
-                    if not me:
-                        oauth_provider.update_pending(
-                            request_id,
-                            login_status="failed",
-                            login_error="Token was rejected by FPL (/api/me failed).",
-                        )
-                        return
-                    client.user_info = me
-                    await store.set_login_success(
-                        request_id, session_id, client
-                    )
-                    mcp_tools._active_session_id = session_id
-                    oauth_provider.update_pending(
-                        request_id,
-                        login_session_id=session_id,
-                        login_status="success",
-                    )
-                except Exception as exc:
-                    oauth_provider.update_pending(
-                        request_id,
-                        login_status="failed",
-                        login_error=f"Token login failed: {exc}",
-                    )
+            api_token, cookies = parse_fpl_credential(token)
+            if not api_token and not cookies:
+                return login_error(
+                    "Could not parse a valid FPL access token or session cookie.",
+                    open_token_panel=True,
+                )
 
-            oauth_provider.update_pending(
-                request_id, login_status="pending", login_error=None
-            )
-            asyncio.create_task(_run_token_login())
-            return RedirectResponse(
-                f"/oauth/login/{request_id}/status",
-                status_code=302,
-            )
+            client = FPLClient(store=store)
+            if api_token:
+                client.set_api_token(api_token)
+            if cookies:
+                client.set_cookies(cookies)
+
+            try:
+                me = await asyncio.wait_for(client.get_me(), timeout=20.0)
+            except Exception as exc:
+                await client.close()
+                return login_error(
+                    f"FPL rejected the pasted token/cookie (/api/me/ failed): {exc}",
+                    open_token_panel=True,
+                )
+
+            player = me.get("player") if isinstance(me, dict) else None
+            entry_id = player.get("entry") if isinstance(player, dict) else None
+            if not entry_id:
+                await client.close()
+                return login_error(
+                    "Token or cookie was not authenticated by FPL (/api/me/ returned no manager entry). "
+                    "Make sure you copied a fresh x-api-authorization Bearer token while signed in.",
+                    open_token_panel=True,
+                )
+
+            session_id = str(uuid.uuid4())
+            client.user_info = me
+            await store.set_login_success(request_id, session_id, client)
+            mcp_tools._active_session_id = session_id
+
+            redirect_uri = oauth_provider.complete_fpl_login(request_id, session_id)
+            if not redirect_uri:
+                return login_error(
+                    "OAuth request expired before authentication completed.",
+                    open_token_panel=True,
+                )
+            return RedirectResponse(redirect_uri, status_code=302)
 
         if not email or not password:
             return login_error(
-                "Provide email + password, or paste an FPL access token."
+                "Provide email + password, or paste an FPL access token / session cookie.",
+                open_token_panel=True,
             )
 
         # Mark pending login and run Playwright in the background so the
@@ -572,7 +711,8 @@ async def oauth_login_submit(request):
                     request_id,
                     login_status="failed",
                     login_error=(
-                        "FPL login timed out after 3 minutes. The Premier League site may be blocking this server — please try again once, or retry later."
+                        "FPL browser login timed out after 3 minutes due to Premier League bot protection. "
+                        "Use 'Paste FPL Session / Token' below to connect immediately."
                     ),
                 )
             except Exception as exc:

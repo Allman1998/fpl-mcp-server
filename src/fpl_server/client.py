@@ -24,9 +24,12 @@ class FPLClient:
         self._store = store
 
     def set_api_token(self, token: str):
-        if not token.startswith("Bearer "):
-            token = f"Bearer {token}"
-        self.api_token = token
+        cleaned = token.strip()
+        if cleaned.lower().startswith("bearer "):
+            cleaned = f"Bearer {cleaned[7:].strip()}"
+        else:
+            cleaned = f"Bearer {cleaned}"
+        self.api_token = cleaned
 
     def set_cookies(self, cookies: Dict[str, str]):
         self.cookies = dict(cookies)
