@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 import httpx
@@ -17,27 +18,42 @@ class FPLClient:
     def __init__(self, store: Optional['SessionStore'] = None):
         self.session: httpx.AsyncClient | None = None
         self._session_loop: asyncio.AbstractEventLoop | None = None
-        self.api_token = None
+        self.api_token: Optional[str] = None
+        self.refresh_token: Optional[str] = None
+        self.token_expires_at: Optional[float] = None
         self.cookies: Dict[str, str] = {}
         self.team_id: Optional[int] = None
         self.user_info: Optional[Dict[str, Any]] = None  # Store user info from /me
         self._store = store
+        self._session_id: Optional[str] = None
 
-    def set_api_token(self, token: str):
+    def set_api_token(
+        self,
+        token: str,
+        *,
+        refresh_token: Optional[str] = None,
+        expires_at: Optional[float] = None,
+    ):
         cleaned = token.strip()
         if cleaned.lower().startswith("bearer "):
             cleaned = f"Bearer {cleaned[7:].strip()}"
         else:
             cleaned = f"Bearer {cleaned}"
         self.api_token = cleaned
+        if refresh_token is not None:
+            self.refresh_token = refresh_token.strip() or None
+        if expires_at is not None:
+            self.token_expires_at = float(expires_at)
 
     def set_cookies(self, cookies: Dict[str, str]):
         self.cookies = dict(cookies)
 
     def to_session_dict(self) -> Dict[str, Any]:
-        """Serialize authentication state (token, cookies, user info) for persistent storage."""
+        """Serialize authentication state (token, refresh_token, cookies, user info) for persistent storage."""
         return {
             "api_token": self.api_token,
+            "refresh_token": self.refresh_token,
+            "token_expires_at": self.token_expires_at,
             "cookies": dict(self.cookies),
             "team_id": self.team_id,
             "user_info": self.user_info,
@@ -52,14 +68,53 @@ class FPLClient:
         """Rehydrate an FPLClient from persisted session state."""
         client = cls(store=store)
         api_token = data.get("api_token")
+        refresh_token = data.get("refresh_token")
+        expires_at = data.get("token_expires_at")
         if api_token:
-            client.set_api_token(api_token)
+            client.set_api_token(
+                api_token,
+                refresh_token=refresh_token,
+                expires_at=expires_at,
+            )
+        elif refresh_token:
+            client.refresh_token = str(refresh_token).strip() or None
+            if expires_at is not None:
+                client.token_expires_at = float(expires_at)
         cookies = data.get("cookies")
         if isinstance(cookies, dict):
             client.set_cookies(cookies)
         client.team_id = data.get("team_id")
         client.user_info = data.get("user_info")
         return client
+
+    async def refresh_access_token(self) -> bool:
+        """Refresh the FPL Bearer access token using the stored OIDC refresh_token."""
+        if not self.refresh_token:
+            return False
+        from .auth import refresh_oidc_token
+
+        try:
+            data = await refresh_oidc_token(self.refresh_token)
+            new_access = data.get("access_token")
+            if not new_access:
+                return False
+            new_refresh = data.get("refresh_token") or self.refresh_token
+            expires_in = data.get("expires_in")
+            new_expires_at = (
+                time.time() + float(expires_in) if expires_in is not None else None
+            )
+            self.set_api_token(
+                str(new_access),
+                refresh_token=str(new_refresh),
+                expires_at=new_expires_at,
+            )
+            if self._store is not None and self._session_id:
+                self._store.save_session(self._session_id, self)
+            logger.info("Refreshed FPL access token via OIDC refresh_token.")
+            return True
+        except Exception as exc:
+            logger.warning("Failed to refresh FPL access token: %s", exc)
+            return False
 
     def _get_session(self) -> httpx.AsyncClient:
         current_loop = asyncio.get_running_loop()
@@ -75,8 +130,14 @@ class FPLClient:
             )
             self._session_loop = current_loop
         return self.session
-        
-    async def _request(self, method: str, endpoint: str, data: dict = None, params: dict = None) -> Any:
+
+    async def _send_once(
+        self,
+        method: str,
+        endpoint: str,
+        data: dict = None,
+        params: dict = None,
+    ) -> httpx.Response:
         url = f"{self.BASE_URL}{endpoint}"
         session = self._get_session()
         headers = {
@@ -89,12 +150,27 @@ class FPLClient:
             headers["Authorization"] = self.api_token
 
         if method == "GET":
-            response = await session.get(url, headers=headers, params=params)
-        else:
-            # Transfer page referer helps some FPL checks
-            if endpoint.startswith("transfers"):
-                headers["Referer"] = "https://fantasy.premierleague.com/transfers"
-            response = await session.post(url, json=data, headers=headers)
+            return await session.get(url, headers=headers, params=params)
+        # Transfer page referer helps some FPL checks
+        if endpoint.startswith("transfers"):
+            headers["Referer"] = "https://fantasy.premierleague.com/transfers"
+        return await session.post(url, json=data, headers=headers)
+
+    async def _request(self, method: str, endpoint: str, data: dict = None, params: dict = None) -> Any:
+        # Proactively refresh if token is near expiry (within 60 seconds)
+        if (
+            self.refresh_token
+            and self.token_expires_at is not None
+            and time.time() >= self.token_expires_at - 60
+        ):
+            await self.refresh_access_token()
+
+        response = await self._send_once(method, endpoint, data=data, params=params)
+
+        # Retry once if FPL returned 401 and we have a refresh_token
+        if response.status_code == 401 and self.refresh_token:
+            if await self.refresh_access_token():
+                response = await self._send_once(method, endpoint, data=data, params=params)
 
         if response.status_code >= 400:
             body = response.text

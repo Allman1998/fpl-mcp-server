@@ -397,7 +397,7 @@ Sign in with your Fantasy Premier League email and password.
 Your password is used only to authenticate with FPL on this server.
 </p>
 {error}
-<form method="post">
+<form action="/oauth/login/{request_id}" method="post">
 <label>
 FPL email
 <input type="email" name="email" autocomplete="username" required>
@@ -414,7 +414,7 @@ FPL password
 1. Sign in at <strong>fantasy.premierleague.com</strong>, open DevTools (F12 → Network), refresh, and click any <code>me/</code> or <code>my-team/</code> request.<br>
 2. Copy the <code>x-api-authorization</code> header value (<code>Bearer eyJ...</code>) — or your <code>Cookie</code> header — and paste it below.
 </div>
-<form method="post">
+<form action="/oauth/login/{request_id}" method="post">
 <label>
 FPL access token or session cookie
 <textarea name="token" rows="3" placeholder="Bearer eyJhbGciOi... (or pl_profile=...; sessionid=...)" required></textarea>
@@ -505,19 +505,29 @@ def parse_fpl_credential(raw: str) -> tuple[str | None, dict[str, str]]:
     return f"Bearer {text}", {}
 
 
-def _render_login_page(error_message: str = "", *, open_token_panel: bool = False) -> str:
+def _render_login_page(
+    request_id: str,
+    error_message: str = "",
+    *,
+    open_token_panel: bool = False,
+) -> str:
     error_html = f'<div class="error">{html.escape(error_message)}</div>' if error_message else ""
     panel_attr = " open" if open_token_panel else ""
-    return LOGIN_PAGE.replace("{error}", error_html).replace("{token_panel_open}", panel_attr)
+    return (
+        LOGIN_PAGE.replace("{request_id}", html.escape(request_id, quote=True))
+        .replace("{error}", error_html)
+        .replace("{token_panel_open}", panel_attr)
+    )
 
 
 def login_error(
+    request_id: str,
     message: str,
     *,
     open_token_panel: bool = False,
 ):
     return HTMLResponse(
-        _render_login_page(message, open_token_panel=open_token_panel),
+        _render_login_page(request_id, message, open_token_panel=open_token_panel),
         status_code=400,
     )
 
@@ -540,7 +550,7 @@ async def oauth_login_page(
             status_code=400,
         )
 
-    return HTMLResponse(_render_login_page())
+    return HTMLResponse(_render_login_page(request_id))
 
 
 
@@ -572,12 +582,13 @@ main{padding:36px;border-radius:24px;background:#f9f9f5;box-shadow:0 25px 70px r
         )
     if status == "failed":
         msg = pending.login_error or "FPL authentication failed."
-        return login_error(msg, open_token_panel=True)
+        return login_error(request_id, msg, open_token_panel=True)
     if status == "success":
         session_id = pending.login_session_id
         if not session_id:
             return login_error(
-                "OAuth request expired before authentication completed."
+                request_id,
+                "OAuth request expired before authentication completed.",
             )
         redirect_uri = oauth_provider.complete_fpl_login(
             request_id, session_id
@@ -585,9 +596,10 @@ main{padding:36px;border-radius:24px;background:#f9f9f5;box-shadow:0 25px 70px r
         if redirect_uri:
             return RedirectResponse(redirect_uri, status_code=302)
         return login_error(
-            "OAuth request expired before authentication completed."
+            request_id,
+            "OAuth request expired before authentication completed.",
         )
-    return login_error("Unexpected login state.")
+    return login_error(request_id, "Unexpected login state.")
 
 
 async def oauth_login_submit(request):
@@ -621,6 +633,7 @@ async def oauth_login_submit(request):
             api_token, cookies = parse_fpl_credential(token)
             if not api_token and not cookies:
                 return login_error(
+                    request_id,
                     "Could not parse a valid FPL access token or session cookie.",
                     open_token_panel=True,
                 )
@@ -636,6 +649,7 @@ async def oauth_login_submit(request):
             except Exception as exc:
                 await client.close()
                 return login_error(
+                    request_id,
                     f"FPL rejected the pasted token/cookie (/api/me/ failed): {exc}",
                     open_token_panel=True,
                 )
@@ -645,6 +659,7 @@ async def oauth_login_submit(request):
             if not entry_id:
                 await client.close()
                 return login_error(
+                    request_id,
                     "Token or cookie was not authenticated by FPL (/api/me/ returned no manager entry). "
                     "Make sure you copied a fresh x-api-authorization Bearer token while signed in.",
                     open_token_panel=True,
@@ -658,6 +673,7 @@ async def oauth_login_submit(request):
             redirect_uri = oauth_provider.complete_fpl_login(request_id, session_id)
             if not redirect_uri:
                 return login_error(
+                    request_id,
                     "OAuth request expired before authentication completed.",
                     open_token_panel=True,
                 )
@@ -665,6 +681,7 @@ async def oauth_login_submit(request):
 
         if not email or not password:
             return login_error(
+                request_id,
                 "Provide email + password, or paste an FPL access token / session cookie.",
                 open_token_panel=True,
             )
@@ -692,7 +709,11 @@ async def oauth_login_submit(request):
 
                 session_id = str(uuid.uuid4())
                 client = FPLClient(store=store)
-                client.set_api_token(token)
+                client.set_api_token(
+                    token,
+                    refresh_token=getattr(auth, "refresh_token", None),
+                    expires_at=getattr(auth, "token_expires_at", None),
+                )
                 if getattr(auth, "cookies", None):
                     client.set_cookies(auth.cookies)
                 await store.set_login_success(
@@ -732,7 +753,8 @@ async def oauth_login_submit(request):
 
     except Exception as exc:
         return login_error(
-            f"FPL authentication failed: {exc}"
+            request_id,
+            f"FPL authentication failed: {exc}",
         )
 
 

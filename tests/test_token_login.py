@@ -223,6 +223,18 @@ class TokenPasteLoginTests(unittest.TestCase):
         # Pending OAuth request remains valid so user can paste a fresh token and retry
         self.assertIsNotNone(self.remote_main.oauth_provider.get_pending(request_id))
 
+    def test_status_failure_page_uses_submit_form_action(self) -> None:
+        _, _, request_id = self._start_oauth_login()
+        self.remote_main.oauth_provider.update_pending(
+            request_id,
+            login_status="failed",
+            login_error="FPL browser login timed out after 3 minutes.",
+        )
+        status_resp = self.client.get(f"/oauth/login/{request_id}/status")
+        self.assertEqual(status_resp.status_code, 400)
+        self.assertIn(f'action="/oauth/login/{request_id}"', status_resp.text)
+        self.assertIn('<details class="token-panel" open>', status_resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()
