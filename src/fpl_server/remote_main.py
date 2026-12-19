@@ -709,7 +709,11 @@ async def oauth_login_submit(request):
 
                 session_id = str(uuid.uuid4())
                 client = FPLClient(store=store)
-                client.set_api_token(token)
+                client.set_api_token(
+                    token,
+                    refresh_token=getattr(auth, "refresh_token", None),
+                    expires_at=getattr(auth, "token_expires_at", None),
+                )
                 if getattr(auth, "cookies", None):
                     client.set_cookies(auth.cookies)
                 await store.set_login_success(

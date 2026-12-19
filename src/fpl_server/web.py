@@ -134,7 +134,11 @@ async def submit_login(request_id: str, email: str = Form(...), password: str = 
         if token:
             session_id = str(uuid.uuid4())
             client = FPLClient(store=store)
-            client.set_api_token(token)
+            client.set_api_token(
+                token,
+                refresh_token=getattr(auth, "refresh_token", None),
+                expires_at=getattr(auth, "token_expires_at", None),
+            )
             if getattr(auth, "cookies", None):
                 client.set_cookies(auth.cookies)
 

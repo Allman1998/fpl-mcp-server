@@ -192,6 +192,8 @@ class SessionStore:
 
     def save_session(self, session_id: str, client: FPLClient) -> None:
         """Cache and persist an authenticated FPLClient session."""
+        if hasattr(client, "_session_id"):
+            client._session_id = session_id
         self.active_sessions[session_id] = client
         if hasattr(client, "to_session_dict"):
             self.session_store.set(
@@ -260,6 +262,7 @@ class SessionStore:
         if not raw:
             return None
         client = FPLClient.from_session_dict(raw, store=self)
+        client._session_id = session_id
         self.active_sessions[session_id] = client
         return client
     
